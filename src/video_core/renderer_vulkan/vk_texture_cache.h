@@ -394,6 +394,15 @@ public:
     std::deque<PendingTranscode> pending_transcodes;
     /// Decode images the GPU is done with, for the next texture of the same shape.
     std::vector<PendingTranscode> free_transcodes;
+    /// Reusable device-local scratch buffer for fused ASTC->BC transcode to avoid allocating
+    /// hundreds of MiB of power-of-two DeviceLocal staging buffers during zone loads.
+    struct AstcFusedScratch {
+        vk::Buffer buffer;
+        u64 size{};
+        u64 tick{};
+        u32 unused_frames{};
+    } astc_fused_scratch;
+    std::deque<std::pair<u64, vk::Buffer>> retired_astc_fused_scratch;
     struct AstcTranscodeMeter {
         std::chrono::steady_clock::time_point window_start{};
         u64 fused{};
@@ -462,8 +471,8 @@ public:
     std::optional<VideoCommon::TransientImageReusePool<vk::Image>> transient_image_pool;
     u64 transient_image_pool_frames{};
     u64 transient_pool_normal_bytes{u64{192} << 20};
-    size_t transient_pool_normal_images{192};
-    u64 transient_pool_normal_age{60};
+    size_t transient_pool_normal_images{384};
+    u64 transient_pool_normal_age{90};
     u64 transient_pool_configured_bytes{};
     size_t transient_pool_configured_images{};
     u64 transient_pool_configured_age{};

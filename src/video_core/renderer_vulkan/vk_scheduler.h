@@ -110,6 +110,12 @@ public:
         return std::unique_lock{execution_mutex};
     }
 
+    /// Submits a sparse bind ordered ahead of subsequent submits via timeline semaphore.
+    VkResult BindSparse(const VkBindSparseInfo& bind_info) {
+        std::scoped_lock lock{submit_mutex};
+        return master_semaphore->BindSparse(bind_info);
+    }
+
     enum class FrameMark : u8 { None, Start, End, Both };
     /// GPU thread, once per present: the frame-end mark this present gets. EDEN_DKB_FRAME_TRACE
     /// marks every present; otherwise only the two presents after RequestGpuBusySample.

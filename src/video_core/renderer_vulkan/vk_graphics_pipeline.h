@@ -166,7 +166,8 @@ public:
         return key;
     }
     /// Each stage's SPIR-V (zstd), kept once the pipeline is built; empty for absent stages.
-    const std::array<std::vector<u8>, NUM_STAGES>& KeptSpirv() const noexcept {
+    const std::array<std::vector<u8>, NUM_STAGES>& KeptSpirv() const {
+        CompressKeptSpirv();
         return kept_spirv;
     }
 
@@ -417,6 +418,11 @@ public:
         build->Build();
     }
 
+    /// Raises the background build to NeedNow without blocking.
+    void PromoteBuild() const {
+        build->PromoteBuild();
+    }
+
     /// Waits up to `timeout` for the build; true when built.
     [[nodiscard]] bool WaitBuilt(std::chrono::microseconds timeout) const {
         return build->WaitFor(timeout);
@@ -557,9 +563,12 @@ private:
     u64 last_use_frame{};
     bool used{};
 
-    std::array<std::vector<u32>, NUM_STAGES> spirv; ///< Until the build makes its modules
+    void CompressKeptSpirv() const;
+
+    mutable std::mutex kept_spirv_mutex;
+    mutable std::array<std::vector<u32>, NUM_STAGES> spirv; ///< Until the build makes its modules
     std::array<vk::ShaderModule, NUM_STAGES> spv_modules;
-    std::array<std::vector<u8>, NUM_STAGES> kept_spirv; ///< zstd, after the build
+    mutable std::array<std::vector<u8>, NUM_STAGES> kept_spirv; ///< zstd, after the build
 
     std::array<Shader::Info, NUM_STAGES> stage_infos;
     std::array<u32, NUM_STAGES> handle_cbufs{};

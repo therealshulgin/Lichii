@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <condition_variable>
 #include <filesystem>
 #include <map>
@@ -23,13 +24,19 @@ class IOFile;
 namespace FileSys {
 
 struct FileReference : public Common::IntrusiveListBaseNode<FileReference> {
+    static constexpr u64 OpenBit = u64{1} << 62;
+    static constexpr u64 ClosingBit = u64{1} << 63;
+    static constexpr u64 CountMask = OpenBit - 1;
+
     std::string path;
     std::optional<u64> size;
     std::shared_ptr<Common::FS::IOFile> file{};
+    std::atomic<Common::FS::IOFile*> fast_read_file{nullptr};
+    std::atomic<u64> read_state{0};
+    std::atomic<bool> recently_used{false};
     bool pending_close_error{};
     bool detached{};
     bool wrote{};
-    size_t active_reads{};
     size_t pending_closes{};
 };
 

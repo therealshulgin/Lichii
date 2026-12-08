@@ -2670,15 +2670,15 @@ TEST_CASE("Split front passes equal and mask acquires only on what their word se
     CHECK(acquire(Equal, 5));
     CHECK(acquire(Mask, 4));
     drains(0);
-    // Not met by what the word settles at: reports NotMet (no operation drain) and waits; polls
-    // while still unmet stay on the 1 ms valve without draining, and a poll passes once memory
-    // meets it, without a drain.
+    // Not met by what the word settles at: reports NotMet (no operation drain) and suspends without
+    // draining; polls while still unmet stay on the 1 ms valve without draining, and a poll passes
+    // once memory meets it, without a drain.
     const u64 operations = stats.drain_operation.load();
     const u64 not_met = stats.trigger_not_met.load();
     CHECK_FALSE(acquire(Equal, 6));
     CHECK(stats.drain_operation.load() == operations);
     CHECK(stats.trigger_not_met.load() == not_met + 1);
-    drains(1);
+    drains(0);
     CHECK_FALSE(dma_pusher.puller.ResumeAcquire(dma_pusher));
     drains(0);
     f.memory.Write<u32>(word, 6);

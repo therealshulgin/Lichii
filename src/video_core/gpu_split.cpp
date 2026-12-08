@@ -817,9 +817,13 @@ std::optional<GpuSplit::SettledWord> GpuSplit::SettledWordAt(const Tegra::Memory
     }
     FlushState();
     // Shader stores are placed nowhere, and the back marks the pages they write GPU-written only
-    // as it runs them (NoteCacheWrite): each one sent may write the word.
-    const u64 others =
-        (std::max)(OtherWritesTarget(memory, address), (std::min)(last_any_write, write_position));
+    // as it runs them (NoteCacheWrite): each one sent may write the word. NVN2 semaphore pools
+    // hold only engine/query releases (tracked above) unless a shader has already written there.
+    u64 others = OtherWritesTarget(memory, address);
+    if (!Tegra::Nx2InSemaphoreRegion(address) ||
+        Tegra::Nx2MayBeGpuWritten(device_address, sizeof(u32))) {
+        others = (std::max)(others, (std::min)(last_any_write, write_position));
+    }
     auto queued = QueuedSemaphoreWriteAt(device_address);
     if (diverted) {
         if (const auto mirrored = QueuedMirrorSemaphoreWriteAt(device_address)) {

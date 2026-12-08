@@ -180,6 +180,8 @@ struct StorageBufferDescriptor {
     u32 indirect_offset{~0U};
     /// How far the program's stores reach past the pointer (unbounded unless proven)
     StorageWriteExtent write_extent{};
+    /// Whether any coherent (.CG) global load targets this storage buffer.
+    bool is_coherent{};
 
     auto operator<=>(const StorageBufferDescriptor&) const = default;
 };

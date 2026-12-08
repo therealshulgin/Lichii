@@ -369,8 +369,7 @@ void BufferArena::RebindVerticesIfNewCommandBuffer(u32 enabled_mask) {
             return;
         }
         NoteVerticesBound(run_first, buffers.size());
-        RecordVertices(scheduler, run_first, run_extended, std::move(buffers), std::move(offsets),
-                       std::move(sizes), std::move(strides));
+        RecordVerticesRange(scheduler, run_first, run_extended, buffers, offsets, sizes, strides);
         buffers.clear();
         offsets.clear();
         sizes.clear();

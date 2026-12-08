@@ -1571,9 +1571,9 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func, bool is_in
         const bool dyn_vi = pipeline->HasDynamicVertexInput();
         auto& flags = maxwell3d->dirty.flags;
         if (flags[Dirty::VertexInput] || flags[VideoCommon::Dirty::VertexBuffers] ||
-            dyn_vi != last_repack_dynamic_input || maxwell3d != last_repack_engine) {
+            dyn_vi != last_repack_dynamic_input || maxwell3d != vertex_repack_engine) {
             last_repack_dynamic_input = dyn_vi;
-            last_repack_engine = maxwell3d;
+            vertex_repack_engine = maxwell3d;
             const u32 repack_dirty =
                 buffer_cache_runtime.SetVertexRepackLayout(maxwell3d->regs, dyn_vi);
             if (repack_dirty) {

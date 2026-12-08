@@ -3257,6 +3257,7 @@ void BufferCache<P>::BindHostGraphicsUniformBuffer(size_t stage, u32 index, u32 
     }
     // A kept range binds a stream allocation, not the buffer: the buffer is touched once it is
     // read.
+    Buffer& buffer = slot_buffers[binding.buffer_id];
     TouchBufferOnce(uniform_touches[stage][index], buffer, binding.buffer_id);
     const u32 offset = has_host_buffer ? buffer.Offset(device_addr) : 0;
     const bool needs_alignment_stream = [&]() {
@@ -3275,7 +3276,8 @@ void BufferCache<P>::BindHostGraphicsUniformBuffer(size_t stage, u32 index, u32 
     const bool may_be_gpu_modified =
         !Tegra::g_nx2_ampere.load(std::memory_order_relaxed) ||
         Tegra::Nx2MayBeGpuWritten(device_addr, size);
-    if (native_bank && (Nx2Perf::Verify() || device_addr != last_native_indirect_addr)) {
+    if (native_bank && (Nx2Perf::Verify() || native_indirect_uniforms_this_frame.empty() ||
+                        device_addr != last_native_indirect_addr)) {
         if ((Nx2Perf::Verify() || !native_indirect_uniforms_this_frame.contains(device_addr)) &&
             (!may_be_gpu_modified || !memory_tracker.IsRegionGpuModified(device_addr, size)) &&
             native_indirect_uniforms_this_frame.insert(device_addr).second) {
@@ -3294,8 +3296,8 @@ void BufferCache<P>::BindHostGraphicsUniformBuffer(size_t stage, u32 index, u32 
                 }};
                 UploadMemory(buffer, upload_size, upload_size, copies);
             }
+            last_native_indirect_addr = device_addr;
         }
-        last_native_indirect_addr = device_addr;
     }
     const bool use_fast_buffer = needs_alignment_stream
         || (has_host_buffer && size <= channel_state->uniform_buffer_skip_cache_size
@@ -3350,7 +3352,6 @@ void BufferCache<P>::BindHostGraphicsUniformBuffer(size_t stage, u32 index, u32 
         return;
     }
     // Classic cached path
-    Buffer& buffer = slot_buffers[binding.buffer_id];
     if (verify_kept && uniform_keep.mismatches++ < 16) {
         LOG_ERROR(HW_GPU,
                   "Uniform keep verify: stage {} slot {} at {:#x}+{:#x} is no longer streamed",

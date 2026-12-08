@@ -903,9 +903,22 @@ void ASTCDecoderPass::AssembleInto(const VideoCommon::ImageInfo& info, u32 skip,
     }
     const auto start = std::chrono::steady_clock::now();
     if (flush_only) {
-        scheduler.Flush();
+        constexpr u64 FlushBatchBytes = u64{32} << 20;
+        const u64 current_tick = scheduler.CurrentTick();
+        if (current_tick != last_flush_tick) {
+            pending_flush_bytes = 0;
+            last_flush_tick = current_tick;
+        }
+        pending_flush_bytes += input_size;
+        if (pending_flush_bytes >= FlushBatchBytes || !scheduler.DeferFlush()) {
+            scheduler.Flush();
+            pending_flush_bytes = 0;
+            last_flush_tick = scheduler.CurrentTick();
+        }
     } else {
         scheduler.Finish();
+        pending_flush_bytes = 0;
+        last_flush_tick = scheduler.CurrentTick();
     }
     const auto end = std::chrono::steady_clock::now();
     static u32 decodes{};

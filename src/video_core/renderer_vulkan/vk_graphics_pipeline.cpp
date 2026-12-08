@@ -1002,19 +1002,10 @@ GraphicsPipeline::GraphicsPipeline(
         if (pipeline_statistics) {
             pipeline_statistics->Collect(device, *pipeline);
         }
-        // Nothing reads the shader modules once the pipeline exists, and the driver keeps a copy
-        // of each one's SPIR-V while it lives (title 1: ~1,500 pipelines, 2-5 modules each).
-        // Its SPIR-V is kept compressed (about a tenth of it), so that an evicted pipeline is
-        // built again without translating its shaders.
+        // Nothing reads the shader modules once the pipeline exists; compress SPIR-V after
+        // Complete() wakes waiting draws.
         for (size_t stage = 0; stage < NUM_STAGES; ++stage) {
             spv_modules[stage].reset();
-            if (!spirv[stage].empty()) {
-                kept_spirv[stage] = Common::Compression::CompressDataZSTD(
-                    reinterpret_cast<const u8*>(spirv[stage].data()),
-                    spirv[stage].size() * sizeof(u32), 1);
-                kept_spirv[stage].shrink_to_fit();
-                spirv[stage] = std::vector<u32>{};
-            }
         }
         if (worker_only_build) {
             const auto elapsed = std::chrono::steady_clock::now() - begin;
@@ -1039,7 +1030,21 @@ GraphicsPipeline::GraphicsPipeline(
             !info.texture_buffer_descriptors.empty() || !info.image_buffer_descriptors.empty();
         unlend_images |= !info.image_descriptors.empty();
     }
-    build.emplace(build_queue, std::move(func), std::move(emit));
+    build.emplace(build_queue, std::move(func), std::move(emit),
+                  [this] { CompressKeptSpirv(); });
+}
+
+void GraphicsPipeline::CompressKeptSpirv() const {
+    std::scoped_lock lock{kept_spirv_mutex};
+    for (size_t stage = 0; stage < NUM_STAGES; ++stage) {
+        if (!spirv[stage].empty()) {
+            kept_spirv[stage] = Common::Compression::CompressDataZSTD(
+                reinterpret_cast<const u8*>(spirv[stage].data()),
+                spirv[stage].size() * sizeof(u32), 1);
+            kept_spirv[stage].shrink_to_fit();
+            spirv[stage] = std::vector<u32>{};
+        }
+    }
 }
 
 void GraphicsPipeline::ConfigureBack(bool is_indexed, BackHalf& half,
@@ -1487,6 +1492,8 @@ u64 KeptGraphicsStages::Bytes() const noexcept {
 }
 
 KeptGraphicsStages GraphicsPipeline::TakeKeptStages() {
+    CompressKeptSpirv();
+    std::scoped_lock lock{kept_spirv_mutex};
     KeptGraphicsStages kept{
         .spirv = std::move(kept_spirv),
         .mesh_emulation = mesh_emulation,

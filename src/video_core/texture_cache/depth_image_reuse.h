@@ -110,9 +110,11 @@ struct TransientImageReuseKey {
     u32 flags{};
     u32 usage{};
     u64 view_formats_hash{};
+    u32 image_type{};
+    u32 depth{1};
 
     [[nodiscard]] bool IsValid() const noexcept {
-        return width != 0 && height != 0 && layers != 0 && levels != 0;
+        return width != 0 && height != 0 && depth != 0 && layers != 0 && levels != 0;
     }
 
     bool operator==(const TransientImageReuseKey&) const = default;
@@ -122,8 +124,8 @@ template <typename Resource>
 class TransientImageReusePool {
 public:
     static constexpr u64 MaxBytes = u64{512} << 20;
-    static constexpr u64 MaxAge = 45;
-    static constexpr size_t MaxImages = 256;
+    static constexpr u64 MaxAge = 300;
+    static constexpr size_t MaxImages = 2048;
     static constexpr size_t MaxExpiresPerTick = 4;
 
     void Configure(u64 max_bytes_, size_t max_images_, u64 max_age_) {
@@ -202,6 +204,8 @@ private:
               (static_cast<u64>(k.usage) << 32)) *
              0xbf58476d1ce4e5b9ULL;
         h ^= (static_cast<u64>(k.flags) ^ k.view_formats_hash) * 0x94d049bb133111ebULL;
+        h ^= (static_cast<u64>(k.image_type) | (static_cast<u64>(k.depth) << 32)) *
+             0x517cc1b727220a95ULL;
         return h ^ (h >> 31);
     }
 

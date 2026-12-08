@@ -494,6 +494,8 @@ public:
     template <typename Ranges>
     void ClaimCpuWrites(const Ranges& ranges);
 
+    void ClearGpuModifiedTrackerIfClean(DAddr device_addr, u64 size) noexcept;
+
     /// Whether WriteMemory uploads a write on a page holding GPU-written data into its buffer
     /// (Switch 2 titles, a buffer registered there) instead of downloading the page first.
     [[nodiscard]] bool InlinesPageWrite(DAddr device_addr, u64 size);
@@ -542,8 +544,16 @@ public:
     void DropEarlyDownloads() {
         early_pages.clear();
     }
+    /// Lock-free check for pending draw-written command list copies.
+    [[nodiscard]] bool HasPendingDrawListCopies() const noexcept {
+        return has_pending_draw_list_copies.load(std::memory_order_relaxed);
+    }
+    /// Records the early downloads of the pages written since their last one (`mutex` held).
+    void RecordEarlyDownloads();
     /// True when it recorded copies, which the GPU completes at `tick` (the caller submits).
     bool Nx2CopyListPages(u64 tick, bool batch_compute = false);
+    /// Copies command list pages written by draws (`mutex` held, outside a render pass).
+    bool Nx2CopyDrawListPages(u64 tick);
     /// GPUBack: resolves collected list-copy requests to value-copied buffer handles/offsets so
     /// GPURender can record the staging copies after an unlent dispatch without lending.
     template <typename Handle>
@@ -979,13 +989,10 @@ private:
     /// download once the writing work is recorded.
     void NoteReadBackWrite(DAddr device_addr, u64 size);
 
-    /// Records the early downloads of the pages written since their last one (`mutex` held).
-    void RecordEarlyDownloads();
     template <typename Handle>
     Nx2UnlentReadDownload<Handle, Async_Buffer> PrepareUnlentDownloadRanges(
         std::span<const std::pair<DAddr, u64>> ranges, bool early,
         std::span<const std::pair<DAddr, u64>> extra = {});
-
     void DeleteBuffer(BufferId buffer_id, bool do_not_mark = false);
 
     [[nodiscard]] Binding StorageBufferBinding(GPUVAddr ssbo_addr, u32 cbuf_index, bool is_written,
@@ -1525,6 +1532,8 @@ private:
     /// Copies replaced while the GPU may still write them: freed once it is past their tick.
     std::vector<std::pair<u64, Nx2Staging>> nx2_retired_list_copies;
     boost::container::small_vector<std::pair<BufferId, DAddr>, 8> nx2_list_copy_requests;
+    boost::container::small_vector<DAddr, 8> nx2_draw_list_copy_requests;
+    std::atomic<bool> has_pending_draw_list_copies{false};
     bool nx2_collect_list_copies{};
 
     struct EmptyRootTablesCache {};

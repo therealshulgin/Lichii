@@ -295,6 +295,7 @@ void BufferCache<P>::WriteMemory(DAddr device_addr, u64 size, bool keep_page_gpu
     if (!already_claimed && IsRegionGpuModified(device_addr, size)) {
         ClearReplacedDownload(device_addr, size);
         gpu_modified_ranges.Subtract(device_addr, size);
+        ClearGpuModifiedTrackerIfClean(device_addr, size);
     }
     // The tracker marks whole pages CPU-modified, which drops their GPU-modified state: GPU-written
     // bytes elsewhere on these pages would never be downloaded, and the page's next upload would
@@ -2026,6 +2027,7 @@ bool BufferCache<P>::DMACopy(
         gpu_modified_ranges.Add(pair.first, pair.second);
         NoteReadBackWrite(pair.first, pair.second);
     }
+    ClearGpuModifiedTrackerIfClean(*cpu_dest_address, amount);
     // The copy rewrites all of the destination, not only the bytes that came from GPU-written
     // source data: a command list page's copy taken before it no longer holds the page.
     if (Tegra::g_nx2_ampere.load(std::memory_order_relaxed)) {
@@ -2074,6 +2076,7 @@ bool BufferCache<P>::DMAClear(GPUVAddr dst_address, u64 amount, u32 value) {
 
     ClearDownload(*cpu_dst_address, size);
     gpu_modified_ranges.Subtract(*cpu_dst_address, size);
+    ClearGpuModifiedTrackerIfClean(*cpu_dst_address, size);
     NoteUniformWrite(*cpu_dst_address, size);
 
     const BufferId buffer = FindBuffer(*cpu_dst_address, static_cast<u32>(size), false);
@@ -2124,6 +2127,7 @@ std::pair<typename P::Buffer*, u32> BufferCache<P>::ObtainCPUBuffer(
     case ObtainBufferOperation::DiscardWrite: {
         ClearDownload(device_addr, size);
         gpu_modified_ranges.Subtract(device_addr, size);
+        ClearGpuModifiedTrackerIfClean(device_addr, size);
         break;
     }
     default:
@@ -2746,12 +2750,30 @@ void BufferCache<P>::PopAsyncFlushes() {
 }
 
 template <class P>
+void BufferCache<P>::ClearGpuModifiedTrackerIfClean(DAddr device_addr, u64 size) noexcept {
+    if (size == 0) {
+        return;
+    }
+    const DAddr page_begin = Common::AlignDown(device_addr, DEVICE_PAGESIZE);
+    const DAddr page_end = Common::AlignUp(device_addr + size, DEVICE_PAGESIZE);
+    if (!memory_tracker.IsRegionGpuModified(page_begin, page_end - page_begin)) {
+        return;
+    }
+    for (DAddr page = page_begin; page < page_end; page += DEVICE_PAGESIZE) {
+        if (!gpu_modified_ranges.Intersects(page, DEVICE_PAGESIZE)) {
+            memory_tracker.UnmarkRegionAsGpuModified(page, DEVICE_PAGESIZE);
+        }
+    }
+}
+
+template <class P>
 template <typename Ranges>
 void BufferCache<P>::ClaimCpuWrites(const Ranges& ranges) {
     for (const auto& [device_addr, size] : ranges) {
         if (IsRegionGpuModified(device_addr, size)) {
             ClearReplacedDownload(device_addr, size);
             gpu_modified_ranges.Subtract(device_addr, size);
+            ClearGpuModifiedTrackerIfClean(device_addr, size);
         }
     }
 }
@@ -2824,6 +2846,7 @@ void BufferCache<P>::PopAsyncBuffers() {
             WriteDownloadedMemory(cpu_written, start, &read_mapped_memory[start - device_addr],
                                   end - start);
             gpu_modified_ranges.Subtract(start, end - start);
+            ClearGpuModifiedTrackerIfClean(start, end - start);
         });
     }
     async_buffers_death_ring.emplace_back(*async_buffer);
@@ -4069,6 +4092,10 @@ void BufferCache<P>::Nx2NoteListWrite(BufferId buffer_id, DAddr device_addr, u64
                 }
                 if (nx2_collect_list_copies) {
                     nx2_list_copy_requests.emplace_back(buffer_id, page_addr);
+                } else if (std::ranges::find(nx2_draw_list_copy_requests, page_addr) ==
+                           nx2_draw_list_copy_requests.end()) {
+                    nx2_draw_list_copy_requests.push_back(page_addr);
+                    has_pending_draw_list_copies.store(true, std::memory_order_relaxed);
                 }
                 if (Tegra::Nx2CmdPageDiag::g_enabled) {
                     Tegra::Nx2CmdPageDiag::NoteWrite(page_addr, device_addr, size,
@@ -4324,6 +4351,51 @@ bool BufferCache<P>::Nx2PlayUnlentListCopies(std::span<const Nx2UnlentListCopy<H
 }
 
 template <class P>
+bool BufferCache<P>::Nx2CopyDrawListPages(u64 tick) {
+    if constexpr (IS_OPENGL) {
+        return false;
+    } else {
+        if (nx2_draw_list_copy_requests.empty()) {
+            return false;
+        }
+        constexpr DAddr page_size = DAddr{1} << Tegra::Nx2WrittenPageBits;
+        boost::container::small_vector<DAddr, 8> pages{nx2_draw_list_copy_requests.begin(),
+                                                       nx2_draw_list_copy_requests.end()};
+        nx2_draw_list_copy_requests.clear();
+        has_pending_draw_list_copies.store(false, std::memory_order_relaxed);
+        auto saved_requests = std::move(nx2_list_copy_requests);
+        nx2_list_copy_requests.clear();
+        for (const DAddr page : pages) {
+            {
+                std::scoped_lock lock{nx2_list_mutex};
+                const auto it = nx2_list_pages.find(page);
+                if (it == nx2_list_pages.end() || it->second.synced_writes == it->second.writes ||
+                    (it->second.copy && it->second.copy_writes == it->second.writes)) {
+                    continue;
+                }
+            }
+            BufferId best_id = NULL_BUFFER_ID;
+            u64 best_overlap = 0;
+            ForEachBufferInRange(page, page_size, [&](BufferId buffer_id, Buffer& buffer) {
+                const DAddr begin = (std::max<DAddr>)(page, buffer.CpuAddr());
+                const DAddr end =
+                    (std::min<DAddr>)(page + page_size, buffer.CpuAddr() + buffer.SizeBytes());
+                if (end > begin && (end - begin) > best_overlap) {
+                    best_overlap = end - begin;
+                    best_id = buffer_id;
+                }
+            });
+            if (best_id != NULL_BUFFER_ID) {
+                nx2_list_copy_requests.emplace_back(best_id, page);
+            }
+        }
+        const bool recorded = Nx2CopyListPages(tick, false);
+        nx2_list_copy_requests = std::move(saved_requests);
+        return recorded;
+    }
+}
+
+template <class P>
 auto BufferCache<P>::Nx2ReadListCopy(DAddr device_addr, std::span<u8> out, bool past_sync,
                                      u64* pending_tick) -> Nx2ListRead {
     if constexpr (IS_OPENGL) {
@@ -4426,6 +4498,18 @@ void BufferCache<P>::Nx2FlushListPages(std::span<const DAddr> pages) {
             if (it != nx2_list_pages.end() && it->second.writes == writes) {
                 it->second.synced_writes = writes;
             }
+        }
+        if (!nx2_draw_list_copy_requests.empty()) {
+            const auto new_end = std::remove_if(
+                nx2_draw_list_copy_requests.begin(), nx2_draw_list_copy_requests.end(),
+                [&](DAddr page) {
+                    const auto it = nx2_list_pages.find(page);
+                    return it == nx2_list_pages.end() ||
+                           it->second.synced_writes == it->second.writes;
+                });
+            nx2_draw_list_copy_requests.erase(new_end, nx2_draw_list_copy_requests.end());
+            has_pending_draw_list_copies.store(!nx2_draw_list_copy_requests.empty(),
+                                               std::memory_order_relaxed);
         }
     }
 }
@@ -5069,6 +5153,7 @@ void BufferCache<P>::InlineMemoryFromGuest(DAddr dest_address, size_t copy_size,
     }
     if (!already_claimed) {
         gpu_modified_ranges.Subtract(dest_address, copy_size);
+        ClearGpuModifiedTrackerIfClean(dest_address, copy_size);
     }
     MarkVertexBuffersStale(dest_address, copy_size);
 
@@ -5099,6 +5184,7 @@ void BufferCache<P>::InlineMemoryImplementation(DAddr dest_address, size_t copy_
                                                 std::span<const u8> inlined_buffer) {
     ClearDownload(dest_address, copy_size);
     gpu_modified_ranges.Subtract(dest_address, copy_size);
+    ClearGpuModifiedTrackerIfClean(dest_address, copy_size);
     MarkVertexBuffersStale(dest_address, copy_size);
 
     BufferId buffer_id = FindBuffer(dest_address, static_cast<u32>(copy_size), false);
@@ -5333,6 +5419,9 @@ void BufferCache<P>::DeleteBuffer(BufferId buffer_id, bool do_not_mark) {
     // Mark the whole buffer as CPU written to stop tracking CPU writes
     if (!do_not_mark) {
         Buffer& buffer = slot_buffers[buffer_id];
+        if (buffer.CpuAddr() != 0 && buffer.SizeBytes() != 0) {
+            gpu_modified_ranges.Subtract(buffer.CpuAddr(), buffer.SizeBytes());
+        }
         memory_tracker.MarkRegionAsCpuModified(buffer.CpuAddr(), buffer.SizeBytes());
     }
 

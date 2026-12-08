@@ -748,6 +748,7 @@ RasterizerVulkan::RasterizerVulkan(Core::Frontend::EmuWindow& emu_window_, Tegra
     VideoCommon::GpuSplit::Get().SetIdleHook(
         [](void* argument) {
             auto* const rasterizer = static_cast<RasterizerVulkan*>(argument);
+            rasterizer->FlushPendingDrawListCopies();
             Scheduler* const owner = &rasterizer->scheduler;
             if (VideoCommon::GpuSplit::LendsToRender()) [[unlikely]] {
                 if (rasterizer->PostRenderOp(VideoCommon::GpuSplit::PostedOp::IdleHook,
@@ -3836,6 +3837,7 @@ void RasterizerVulkan::PlayUnlentDispatch(UnlentDispatch& dispatch) {
 }
 
 void RasterizerVulkan::DispatchCompute() {
+    FlushPendingDrawListCopies();
     if (VideoCommon::GpuSplit::LendsToRender()) [[unlikely]] {
         if (VideoCommon::GpuSplit::UnlendsDispatch() && TryUnlendDispatch()) {
             return;
@@ -4200,6 +4202,9 @@ void RasterizerVulkan::Query(GPUVAddr gpu_addr, VideoCommon::QueryType type,
                              VideoCommon::QueryPropertiesFlags flags, u32 payload, u32 subreport) {
     using VideoCommon::GpuSplit;
     const bool is_fence = True(flags & VideoCommon::QueryPropertiesFlags::IsAFence);
+    if (is_fence) {
+        FlushPendingDrawListCopies();
+    }
     const bool lends = GpuSplit::LendsToRender();
     if (lends && !gpu_memory->GpuToCpuAddress(gpu_addr)) {
         static const bool trace =
@@ -4319,6 +4324,23 @@ void RasterizerVulkan::SubmitNx2ListCopies() {
     // submitted yet has the back submit it between entries (IsGpuTickDone, WaitSubmittedTick).
     if (buffer_cache.Nx2CopyListPages(scheduler.CurrentTick(), true) && !scheduler.DeferFlush()) {
         scheduler.Flush();
+    }
+}
+
+void RasterizerVulkan::FlushPendingDrawListCopies() {
+    if (!buffer_cache.HasPendingDrawListCopies()) {
+        return;
+    }
+    auto run = [this] {
+        std::scoped_lock lock{buffer_cache.mutex};
+        if (buffer_cache.Nx2CopyDrawListPages(scheduler.CurrentTick()) && !scheduler.DeferFlush()) {
+            scheduler.Flush();
+        }
+    };
+    if (VideoCommon::GpuSplit::LendsToRender()) {
+        VideoCommon::GpuSplit::Get().LendRender(run);
+    } else {
+        run();
     }
 }
 
@@ -5309,6 +5331,7 @@ void RasterizerVulkan::ModifyGPUMemory(size_t as_id, GPUVAddr addr, u64 size) {
 }
 
 void RasterizerVulkan::SignalFence(std::function<void()>&& func) {
+    FlushPendingDrawListCopies();
     // EDEN_NX2_RENDER_POST_SIGNAL_FENCE: as a posted sync point. The callback runs where it did,
     // on the fence's completion; only the fence is made on GPURender in stream order.
     if (FencePostable(VideoCommon::GpuSplit::PostedOp::SignalFence)) {
@@ -5334,6 +5357,7 @@ void RasterizerVulkan::SyncOperation(std::function<void()>&& func) {
 }
 
 void RasterizerVulkan::SignalSyncPoint(u32 value) {
+    FlushPendingDrawListCopies();
     if (PostFence([this, value] {
             VideoCommon::Nx2FastDraw::NoteSync();
             fence_manager.SignalSyncPoint(value);
@@ -5439,6 +5463,7 @@ void RasterizerVulkan::FlushAndInvalidateRegion(DAddr addr, u64 size,
 }
 
 void RasterizerVulkan::WaitForIdle() {
+    FlushPendingDrawListCopies();
     // EDEN_NX2_RENDER_POST_WFI: with no report since the last lent fence (whose commit synced
     // the queries), no streamer has a sync pending and NotifyWFI leaves the back's buffer cache
     // alone: the rest is GPURender's recording.
@@ -5527,6 +5552,7 @@ void RasterizerVulkan::TiledCacheBarrier() {
 }
 
 void RasterizerVulkan::FlushCommands() {
+    FlushPendingDrawListCopies();
     // GPURender's own counters (draw_counter, pending_native_work) and scheduler, nothing back to
     // the back (Fritchii f5afca4c9).
     if (PostRenderOp(VideoCommon::GpuSplit::PostedOp::FlushCommands, [this] { FlushCommands(); })) {

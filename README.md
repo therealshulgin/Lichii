@@ -24,6 +24,32 @@ This is an independent fork, not an official release of those upstream projects.
 
 Visit the [Lichii game compatibility website](https://lichii.zortos.me) to find games and compare community compatibility reports.
 
+## Performance Benchmarks (this fork)
+
+This fork (`therealshulgin/Lichii`) tracks upstream `zortos293/Lichii` (`nx2` / `build-596`, which integrated Layer 1 of [PR #3166](https://github.com/zortos293/Lichii/pull/3166) via [PR #3190](https://github.com/zortos293/Lichii/pull/3190)) and adds the remaining **Lot T Wave P0** optimizations: non-blocking `KickPendingFencesAsync`, fused ASTC-to-BC transcoding with a reusable `DeviceLocal` scratch buffer, VRAM-tiered reuse pool, `BindSparse` timeline semaphore ordering, `NeedNow` shader job priority, per-SSBO `NonWritable`/`Coherent` SPIR-V, host FP16 upscalers, DCC-friendly present targets, and lock-free `.nup`/VFS streaming (**`6.84×` faster** DKB `.nup` I/O: `156.9 → 22.9 ms`, zero `>16 ms` spikes).
+
+> **Methodology**: Strict apples-to-apples comparison using identical `clang-cl 22.1.8` ThinLTO + PGO + AVX2 flags, **`-Clean` (0% profiling overhead)** in alternating runs on the same machine, and **`EDEN_NX2_NVIDIA_FP16` OFF by default**.
+
+### Laptop RTX 3080 (8 GB VRAM, Ryzen 9 6900HX, Performance Mode)
+
+| Game & Res. | Old `nx2` (`cd92133`) | Upstream `nx2` (`4a6aa07`, Phases 1–14) | **Unified PR `#3166` + Lot T** | **Net Delta vs Upstream (`4a6aa07`)** |
+|---|---:|---:|---:|---|
+| ***Mario Kart World* — 2K** | `27.82 FPS` (`p50` 33.7 ms) | `29.68 FPS` (`p50` 32.2 ms, `max` 235.0 ms, 4,941 MiB) | **`46.42 FPS`** (`p50` **19.8 ms**, `max` **113.9 ms**, **4,207 MiB**) | **`+56.4%` FPS**, **`-734 MiB` VRAM**, **`max -51.5%`** |
+| ***Mario Kart World* — 4K** | `29.85 FPS` (`p99` 56.5 ms) | `31.84 FPS` (`p99` 49.0 ms, `max` 189.4 ms, 6,561 MiB) | **`46.12 FPS`** (`p99` **35.3 ms**, `max` **136.1 ms**, **5,473 MiB**) | **`+44.8%` FPS**, **`-1,088 MiB` VRAM**, **`p99 -27.9%`** |
+| ***Donkey Kong Bananza* — 2K** | `68.29 FPS` (`p50` 14.3 ms) | `77.87 FPS` (`p50` 12.6 ms, `max` 24.5 ms, 0 stut) | **`99.12 FPS`** (`p50` **9.81 ms**, `max` **16.6 ms**, **`0`** stut) | **`+27.3%` FPS**, `p50 -22.3%`, **`max -32.2%`** |
+| ***Donkey Kong Bananza* — 4K** | `56.11 FPS` (`67` stut) | `69.49 FPS` (`p50` 13.8 ms, `max` 237.1 ms, 2,599 MiB) | **`85.38 FPS`** (`p50` **11.3 ms**, `max` **46.4 ms**, **2,491 MiB**) | **`+22.9%` FPS**, **`-108 MiB` VRAM**, **`max -80.4%`** |
+| ***Ocarina of Time* — 2K** | `31.87 FPS` (`p50` 30.8 ms) | `34.08 FPS` (`p50` 28.8 ms, 4,339 MiB, 0 stut) | **`36.49 FPS`** *(3/3 clean)* (`p50` **26.0 ms**, **4,040 MiB**, **`0`** stut) | **`+7.1%` FPS**, `p50 -9.6%`, **`-299 MiB` VRAM** |
+| ***Ocarina of Time* — 4K** | `27.74 FPS` (`19` stut) | `30.19 FPS` (`p50` 31.6 ms, `max` 115.4 ms, 6,948 MiB) | **`30.61 FPS`** (`p50` **30.5 ms**, `max` **79.2 ms**, **6,669 MiB**) | **`+1.4%` FPS**, **`-279 MiB` VRAM**, **`max -31.4%`** |
+
+### Desktop RTX 4090 Reference (24 GB VRAM, Ryzen 9 7950X — Layer 1 vs `cd92133`)
+
+| Game & Scene | `nx2` (`cd92133`, Clang+PGO) | **Layer 1 (`pr/perf-opt-clean`)** | Net Delta |
+|---|---:|---:|---|
+| ***Ocarina of Time* — 5K (`2880p`)** | `55.69 FPS` (`p99` 24.2 ms, `max` 72.8 ms) | **`60.00 FPS` locked** (`p99` **21.3 ms**, `0` stut) | **`+7.7%` → exact 60.0 Hz lock at 5K** |
+| ***Ocarina of Time* — 2K Zone-Load (`0–30 s`)** | `51.24 FPS` (`p99` 68.6 ms, `max` 581.8 ms) | **`54.55 FPS`** (`p99` **26.6–34.8 ms**, `max` **321.8–406.2 ms**) | **`p99 -49.3%` to `-60.0%`**, **`max -30.2%` to `-46.4%`** |
+| ***Donkey Kong Bananza* — 2K / 5K Intro** | `58.95 FPS` (`max` 219.6 ms, `5` stut; `QC` 2,975/s) | **`59.76 FPS`** (`max` **112.0 ms**, **`1`** stut; `QC` **240/s**) | **`max -49.0%`**, **`-80%` stutters**, **`QC -91.9%`** |
+| ***Mario Kart World* — 2K / 5K Open World** | `50.80 FPS` (`p99` 37.4 ms, `24` stut; boot 31.0 s) | **`58.49 FPS`** (`p99` **29.2 ms**, **`9`** stut; boot **25.0 s**) | **`+15.1%` FPS**, **`-62.5%` stutters**, **boot `-19.4%`** |
+
 ## Downloads and setup
 
 Download Lichii only from this repository's [releases page](https://github.com/zortos293/Lichii/releases). Lichii has no other download site: archives offered elsewhere, such as lichii.org, are not built by this project, and one has been reported to install malware ([#545](https://github.com/zortos293/Lichii/issues/545)).

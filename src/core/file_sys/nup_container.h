@@ -36,8 +36,9 @@ struct NupDecompressCache;
 class NupContainer {
 public:
     static constexpr std::array<u8, 4> HeaderMagic{'N', 'U', 'P', 0x01};
-    /// Memory budget for decoded zstd members.
+    /// Baseline memory budget for decoded zstd members; adapted upward on hosts with >= 16 GiB RAM.
     static constexpr std::size_t DefaultCacheCap = 512 * 1024 * 1024;
+    static std::size_t AdaptiveDefaultCacheCap();
 
     enum class PackageKind : u8 {
         Base = 0,
@@ -89,7 +90,8 @@ public:
 
     /// Zstd members larger than half of `memory_cache_cap` are decompressed to a temporary file
     /// in `spill_dir` (the cache directory by default) instead of being held in memory.
-    explicit NupContainer(VirtualFile file_, std::size_t memory_cache_cap = DefaultCacheCap,
+    /// Passing 0 for `memory_cache_cap` selects `AdaptiveDefaultCacheCap()`.
+    explicit NupContainer(VirtualFile file_, std::size_t memory_cache_cap = 0,
                           std::filesystem::path spill_dir_ = {});
     ~NupContainer();
 

@@ -326,8 +326,12 @@ void RealVfsFilesystem::RefreshReferenceLocked(FileReference& reference, OpenMod
                                       FS::FileType::BinaryFile);
         if (reference.file) {
             num_open_files++;
+            reference.fast_read_file.store(reference.file.get(), std::memory_order_relaxed);
+            reference.read_state.fetch_or(FileReference::OpenBit, std::memory_order_release);
         }
     }
+
+    reference.recently_used.store(false, std::memory_order_relaxed);
 
     // Reinsert into list.
     this->InsertReferenceIntoListLocked(reference);
@@ -368,22 +372,35 @@ void RealVfsFilesystem::CloseCachedReferenceLocked(std::unique_lock<std::mutex>&
         if (!ref->file) {
             return;
         }
-        if (ref->active_reads == 0) {
-            CloseReferenceLocked(*ref);
-            return;
+        if (ref->pending_closes == 0) {
+            u64 expected = FileReference::OpenBit;
+            if (ref->read_state.compare_exchange_strong(expected, FileReference::ClosingBit,
+                                                        std::memory_order_acq_rel,
+                                                        std::memory_order_acquire)) {
+                CloseReferenceLocked(*ref);
+                ref->read_state.fetch_and(~FileReference::ClosingBit, std::memory_order_release);
+                reads_cv.notify_all();
+                return;
+            }
         }
         const auto keep_alive = it->second.file.lock();
         if (!keep_alive) {
             CloseReferenceLocked(*ref);
             return;
         }
-        ref->pending_closes++;
-        reads_cv.wait(lk, [&] { return ref->active_reads == 0; });
-        if (--ref->pending_closes == 0) {
-            reads_cv.notify_all();
+        if (ref->pending_closes++ == 0) {
+            ref->read_state.fetch_or(FileReference::ClosingBit, std::memory_order_acq_rel);
         }
+        reads_cv.wait(lk, [&] {
+            return (ref->read_state.load(std::memory_order_acquire) & FileReference::CountMask) ==
+                   0;
+        });
         if (ref->file) {
             CloseReferenceLocked(*ref);
+        }
+        if (--ref->pending_closes == 0) {
+            ref->read_state.fetch_and(~FileReference::ClosingBit, std::memory_order_release);
+            reads_cv.notify_all();
         }
     }
 }
@@ -398,6 +415,8 @@ void RealVfsFilesystem::CloseReferenceLocked(FileReference& reference) {
 }
 
 void RealVfsFilesystem::CloseFileLocked(FileReference& reference) {
+    reference.read_state.fetch_and(~FileReference::OpenBit, std::memory_order_release);
+    reference.fast_read_file.store(nullptr, std::memory_order_relaxed);
     if (reference.wrote) {
         const bool had_error = reference.file->HasError();
         if (!reference.file->Close() || had_error) {
@@ -421,10 +440,33 @@ void RealVfsFilesystem::EvictSingleReferenceLocked() {
         return;
     }
 
-    for (auto it = open_references.rbegin(); it != open_references.rend(); ++it) {
-        if (it->active_reads == 0 && it->pending_closes == 0) {
-            CloseReferenceLocked(*it);
-            return;
+    const std::size_t limit = open_references.size();
+    for (int pass = 0; pass < 2; ++pass) {
+        auto it = open_references.end();
+        std::size_t checked = 0;
+        while (it != open_references.begin() && checked < limit) {
+            --it;
+            ++checked;
+            FileReference& ref = *it;
+            if (pass == 0 && ref.recently_used.exchange(false, std::memory_order_relaxed)) {
+                it = open_references.erase(it);
+                open_references.push_front(ref);
+                if (checked >= limit) {
+                    break;
+                }
+                continue;
+            }
+            if (ref.pending_closes == 0) {
+                u64 expected = FileReference::OpenBit;
+                if (ref.read_state.compare_exchange_strong(expected, FileReference::ClosingBit,
+                                                           std::memory_order_acq_rel,
+                                                           std::memory_order_acquire)) {
+                    CloseReferenceLocked(ref);
+                    ref.read_state.fetch_and(~FileReference::ClosingBit, std::memory_order_release);
+                    reads_cv.notify_all();
+                    return;
+                }
+            }
         }
     }
 }
@@ -506,14 +548,40 @@ bool RealVfsFile::IsReadable() const {
 
 std::size_t RealVfsFile::Read(u8* data, std::size_t length, std::size_t offset) const {
     if (!IsWritable()) {
+        // Lock-free fast path when the read-only handle is already open and not closing:
+        // pinning read_state prevents eviction or close until ReadAt finishes.
+        u64 state = reference->read_state.load(std::memory_order_acquire);
+        while ((state & FileReference::ClosingBit) == 0 && (state & FileReference::OpenBit) != 0) {
+            if (reference->read_state.compare_exchange_weak(
+                    state, state + 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                if (!reference->recently_used.load(std::memory_order_relaxed)) {
+                    reference->recently_used.store(true, std::memory_order_relaxed);
+                }
+                FS::IOFile* const io_file =
+                    reference->fast_read_file.load(std::memory_order_relaxed);
+                const std::size_t read =
+                    io_file->ReadAt(static_cast<u64>(offset), std::span{data, length});
+                const u64 prev = reference->read_state.fetch_sub(1, std::memory_order_acq_rel);
+                if ((prev & FileReference::ClosingBit) != 0 &&
+                    (prev & FileReference::CountMask) == 1) {
+                    std::scoped_lock lk{base.list_lock};
+                    base.reads_cv.notify_all();
+                }
+                return read;
+            }
+        }
+
         std::shared_ptr<FS::IOFile> io_file;
         {
             std::unique_lock lk{base.list_lock};
-            base.reads_cv.wait(lk, [&] { return reference->pending_closes == 0; });
+            base.reads_cv.wait(lk, [&] {
+                return (reference->read_state.load(std::memory_order_acquire) &
+                        FileReference::ClosingBit) == 0;
+            });
             base.RefreshReferenceLocked(*reference, perms);
             io_file = reference->file;
             if (io_file) {
-                reference->active_reads++;
+                reference->read_state.fetch_add(1, std::memory_order_acq_rel);
             }
         }
         if (!io_file) {
@@ -521,11 +589,10 @@ std::size_t RealVfsFile::Read(u8* data, std::size_t length, std::size_t offset) 
         }
         const std::size_t read = io_file->ReadAt(static_cast<u64>(offset), std::span{data, length});
         io_file.reset();
-        {
+        const u64 prev = reference->read_state.fetch_sub(1, std::memory_order_acq_rel);
+        if ((prev & FileReference::ClosingBit) != 0 && (prev & FileReference::CountMask) == 1) {
             std::scoped_lock lk{base.list_lock};
-            if (--reference->active_reads == 0 && reference->pending_closes > 0) {
-                base.reads_cv.notify_all();
-            }
+            base.reads_cv.notify_all();
         }
         return read;
     }
